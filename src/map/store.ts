@@ -70,6 +70,7 @@ export type SandboxState = {
   toggleGroup: (key: GroupKey) => void;
   addFeature: (feature: Feature) => void;
   patchFeature: (id: string, partial: object, coalesceKey?: string) => void;
+  setFeaturesHidden: (ids: string[], hidden: boolean) => void;
   deleteFeature: (id: string) => void;
   deleteFeatures: (ids: string[]) => void;
   duplicateFeature: (id: string) => void;
@@ -330,6 +331,25 @@ export const useSandbox = create<SandboxState>()(
           past: burst ? state.past : [...state.past, { scenarioId: scenario.id, features: before }].slice(-80),
           future: [],
           coalesce: coalesceKey ? { key: coalesceKey, at: now, features: before } : null,
+        });
+      },
+      setFeaturesHidden: (ids, hidden) => {
+        if (!collabWriteOk()) return;
+        const state = get();
+        const scenario = currentOf(state);
+        const drop = new Set(ids);
+        let changed = false;
+        const features = scenario.features.map((feature) => {
+          if (!drop.has(feature.id) || feature.hidden === hidden) return feature;
+          changed = true;
+          return { ...feature, hidden };
+        });
+        if (!changed) return;
+        set({
+          scenarios: replace(state, { ...scenario, features, updatedAt: Date.now() }),
+          past: [...state.past, { scenarioId: scenario.id, features: scenario.features }].slice(-80),
+          future: [],
+          coalesce: null,
         });
       },
       deleteFeature: (id) => {

@@ -175,6 +175,7 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
   map.getContainer().appendChild(svg);
   const markSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   markSvg.classList.add("mark-overlay");
+  markSvg.style.pointerEvents = "none";
   map.getContainer().appendChild(markSvg);
   const markNodes = new Map<string, SVGPathElement>();
 
@@ -191,7 +192,7 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
   let circleCenter: LngLat | null = null;
   let measureDone = false;
   let drawing = false;
-  let extend: { id: string; end: "start" | "end"; extra: LngLat[] } | null = null;
+  let endEdit: { id: string; end: "start" | "end"; phase: "menu" | "extend" | "ends" } | null = null;
   let lastClick = 0;
   let seenNonce = useSandbox.getState().focus?.nonce ?? -1;
   let baseKey = "";
@@ -235,12 +236,19 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
 
   const pointerDrag = (onMove: (ev: MouseEvent) => void, onUp: (ev: MouseEvent) => void) => {
     map.dragging.disable();
+    let done = false;
     const move = (ev: MouseEvent) => onMove(ev);
     const up = (ev: MouseEvent) => {
-      window.removeEventListener("mousemove", move);
-      window.removeEventListener("mouseup", up);
+      if (done) return;
+      done = true;
+      window.removeEventListener("mousemove", move, true);
+      window.removeEventListener("mouseup", up, true);
+      window.removeEventListener("pointerup", up, true);
+      window.removeEventListener("blur", up, true);
       document.body.classList.remove("leaflet-dragging");
+      map.getContainer().classList.remove("leaflet-dragging");
       map.dragging.enable();
+      drawing = false;
       const state = useSandbox.getState();
       const view = activeScenario(state).mode === "view";
       const select = state.tool === "select";
@@ -250,8 +258,10 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
       }
       onUp(ev);
     };
-    window.addEventListener("mousemove", move);
-    window.addEventListener("mouseup", up);
+    window.addEventListener("mousemove", move, true);
+    window.addEventListener("mouseup", up, true);
+    window.addEventListener("pointerup", up, true);
+    window.addEventListener("blur", up, true);
   };
   const latLngOf = (ev: MouseEvent) => map.mouseEventToLatLng(ev);
 
@@ -392,8 +402,41 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
     }
   };
 
+  const beginExtend = () => {
+    const pending = endEdit;
+    if (!pending || pending.phase !== "extend") return;
+    const feature = activeScenario(useSandbox.getState()).features.find((item) => item.id === pending.id);
+    if (!feature || !("points" in feature)) return;
+    const extra: LngLat[] = [];
+    drawing = true;
+    pointerDrag(
+      (ev) => {
+        const point = fromLL(latLngOf(ev));
+        const anchor = extra[extra.length - 1] ?? (pending.end === "end" ? feature.points[feature.points.length - 1]! : feature.points[0]!);
+        if (!nearPx(map, anchor, point, 3)) extra.push(point);
+        const preview = pending.end === "end" ? [...feature.points, ...extra] : [...[...extra].reverse(), ...feature.points];
+        showRubber(preview, false);
+      },
+      () => {
+        endEdit = null;
+        if (extra.length) {
+          const points =
+            pending.end === "end" ? dedupe([...feature.points, ...extra]) : dedupe([...[...extra].reverse(), ...feature.points]);
+          useSandbox.getState().patchFeature(feature.id, { points });
+        }
+        clearDraft();
+        syncHandles();
+      },
+    );
+  };
+
   const startShapeDrag = (event: MapEvent, id: string) => {
     if (useSandbox.getState().tool !== "select") return;
+    if (activeScenario(useSandbox.getState()).mode === "view") return;
+    if (endEdit?.phase === "extend") {
+      beginExtend();
+      return;
+    }
     L.DomEvent.stopPropagation(event.originalEvent);
     const feature = activeScenario(useSandbox.getState()).features.find((item) => item.id === id);
     if (!feature || feature.kind === "unit" || feature.kind === "fort" || feature.kind === "label") return;
@@ -579,6 +622,7 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
         node.setAttribute("stroke", color);
         node.setAttribute("stroke-width", "1.35");
         node.setAttribute("stroke-linecap", "butt");
+        node.style.pointerEvents = "none";
         markSvg.appendChild(node);
         markNodes.set(color, node);
       }
@@ -916,34 +960,81 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
       return;
     }
     if (feature.kind === "unit" || feature.kind === "fort" || feature.kind === "label") return;
-    const openLine = !pathClosed(feature) && (feature.kind === "curve" || feature.kind === "freehand" || feature.kind === "arrow");
-    if (openLine && feature.points.length >= 2) {
-      const cap = (at: LngLat, end: "start" | "end") => {
-        const button = L.marker(toLL(at), {
+    if (feature.kind === "freehand" && !pathClosed(feature) && feature.points.length >= 2) {
+      const first = feature.points[0]!;
+      const last = feature.points[feature.points.length - 1]!;
+      const choosing = endEdit?.id === feature.id && endEdit.phase === "menu";
+      const movingEnds = endEdit?.id === feature.id && endEdit.phase === "ends";
+      if (!movingEnds) {
+        const cap = (at: LngLat, end: "start" | "end") => {
+          const button = L.marker(toLL(at), {
+            pane: "handlePane",
+            keyboard: false,
+            icon: L.divIcon({
+              className: "end-handle",
+              html: "<span>+</span>",
+              iconSize: [22, 22],
+              iconAnchor: [11, 11],
+            }),
+          }).addTo(handleLayer);
+          button.on("mousedown", (event: MapEvent) => {
+            L.DomEvent.stopPropagation(event.originalEvent);
+            swallow = true;
+          });
+          button.on("click", (event: MapEvent) => {
+            L.DomEvent.stopPropagation(event.originalEvent);
+            swallow = true;
+            endEdit = endEdit?.id === feature.id && endEdit.end === end && endEdit.phase === "menu" ? null : { id: feature.id, end, phase: "menu" };
+            syncHandles();
+          });
+        };
+        cap(first, "start");
+        cap(last, "end");
+      }
+      if (choosing && endEdit) {
+        const at = endEdit.end === "start" ? first : last;
+        const menu = L.marker(toLL(at), {
           pane: "handlePane",
           keyboard: false,
+          zIndexOffset: 800,
           icon: L.divIcon({
-            className: "end-handle",
-            html: "<span>+</span>",
-            iconSize: [22, 22],
-            iconAnchor: [11, 11],
+            className: "end-menu",
+            html: `<button type="button" data-act="extend">延长</button><button type="button" data-act="ends">改端点</button>`,
+            iconSize: [132, 32],
+            iconAnchor: [66, 40],
           }),
         }).addTo(handleLayer);
-        button.on("mousedown", (event: MapEvent) => {
-          L.DomEvent.stopPropagation(event.originalEvent);
-          swallow = true;
-        });
-        button.on("click", (event: MapEvent) => {
-          L.DomEvent.stopPropagation(event.originalEvent);
-          swallow = true;
-          extend = { id: feature.id, end, extra: [] };
-          drawing = true;
-          draft = [];
+        const root = menu.getElement();
+        root?.querySelector("[data-act=extend]")?.addEventListener("click", (event) => {
+          event.stopPropagation();
+          endEdit = { id: feature.id, end: endEdit?.end ?? "end", phase: "extend" };
           syncHandles();
         });
-      };
-      cap(feature.points[0]!, "start");
-      cap(feature.points[feature.points.length - 1]!, "end");
+        root?.querySelector("[data-act=ends]")?.addEventListener("click", (event) => {
+          event.stopPropagation();
+          endEdit = { id: feature.id, end: endEdit?.end ?? "end", phase: "ends" };
+          syncHandles();
+        });
+      }
+      if (endEdit?.id === feature.id && endEdit.phase === "extend") {
+        const at = endEdit.end === "start" ? first : last;
+        L.marker(toLL(at), {
+          pane: "handlePane",
+          interactive: false,
+          keyboard: false,
+          icon: L.divIcon({
+            className: "end-menu",
+            html: "<span>按住拖动</span>",
+            iconSize: [88, 28],
+            iconAnchor: [44, 36],
+          }),
+        }).addTo(handleLayer);
+      }
+      if (movingEnds) {
+        add(first, (event) => dragVertex(feature.id, 0, event));
+        add(last, (event) => dragVertex(feature.id, feature.points.length - 1, event));
+      }
+      return;
     }
     if (feature.points.length > 48) return;
     feature.points.forEach((point, index) => {
@@ -1076,19 +1167,6 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
   };
 
   const finishPath = () => {
-    if (extend) {
-      const pending = extend;
-      extend = null;
-      drawing = false;
-      const feature = activeScenario(useSandbox.getState()).features.find((item) => item.id === pending.id);
-      if (feature && "points" in feature && pending.extra.length) {
-        const extra = dedupe(pending.extra);
-        const points = pending.end === "end" ? dedupe([...feature.points, ...extra]) : dedupe([...extra].reverse().concat(feature.points));
-        useSandbox.getState().patchFeature(feature.id, { points });
-      }
-      clearDraft();
-      return;
-    }
     const reachId = useSandbox.getState().reachId;
     if (reachId) {
       const points = dedupe(draft);
@@ -1144,15 +1222,6 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
     }
     const state = useSandbox.getState();
     const point = fromLL(event.latlng);
-    if (extend) {
-      extend.extra.push(point);
-      const feature = activeScenario(state).features.find((item) => item.id === extend.id);
-      if (feature && "points" in feature) {
-        const preview = extend.end === "end" ? [...feature.points, ...extend.extra] : [...extend.extra].reverse().concat(feature.points);
-        showRubber(preview, false);
-      }
-      return;
-    }
     if (state.reachId) {
       draft.push(point);
       showRubber(draft, draft.length >= 3);
@@ -1315,6 +1384,10 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
   map.on("mousedown", (event: MapEvent) => {
     const oe = event.originalEvent;
     if (oe.button !== 0) return;
+    if (endEdit?.phase === "extend") {
+      beginExtend();
+      return;
+    }
     const state = useSandbox.getState();
     if (state.tool !== "select" || activeScenario(state).mode === "view") return;
     const target = oe.target as HTMLElement | null;
@@ -1453,6 +1526,8 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
     const scenario = activeScenario(useSandbox.getState());
     const spec = BASEMAPS.find((item) => item.id === scenario.basemap) ?? BASEMAPS[0]!;
     host.dataset.tone = spec.tone;
+    map.setMaxZoom(spec.maxZoom);
+    if (map.getZoom() > spec.maxZoom) map.setZoom(spec.maxZoom);
     const nextBase = `${spec.id}`;
     if (nextBase !== baseKey) {
       if (map.hasLayer(base)) map.removeLayer(base);
@@ -1691,6 +1766,7 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
   const unsub = useSandbox.subscribe((state, prev) => {
     if (syncingView) return;
     if (state.tool !== prev.tool || state.activeId !== prev.activeId) clearDraft();
+    if (state.selectedId !== prev.selectedId) endEdit = null;
     if (state.focus && state.focus.nonce !== seenNonce) {
       seenNonce = state.focus.nonce;
       fly(state.focus.lng, state.focus.lat, state.focus.zoom);
@@ -1740,10 +1816,11 @@ export function mountMap(L: LeafletNS, host: HTMLElement): () => void {
       return;
     }
     if (event.key === "Escape") {
-      if (extend) {
-        extend = null;
+      if (endEdit) {
+        endEdit = null;
         drawing = false;
         clearDraft();
+        syncHandles();
         return;
       }
       if (state.reachId) {

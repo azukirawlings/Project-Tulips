@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Copy, Eye, EyeOff, Trash2, X } from "lucide-react";
+import { Copy, Trash2, X } from "lucide-react";
 import { compressImage, Presence } from "./Chrome";
 import { formatDistance, pathLength } from "@/map/geo";
 import { activeScenario, useSandbox } from "@/map/store";
@@ -13,11 +13,9 @@ import {
   SERVICES,
   UNIT_TYPES,
   factionColor,
-  factionTone,
-  groupOf,
   labelOf,
 } from "@/map/types";
-import { parentChoices, unitStock, unitsOf, fitPair } from "@/map/order";
+import { descendantIds, fitPair, levelRank, parentChoices, unitStock, unitsOf } from "@/map/order";
 import { SideOrg } from "./Overview";
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
@@ -35,8 +33,9 @@ export function Inspector() {
   const selectedId = useSandbox((state) => state.selectedId);
   const toggleGroup = useSandbox((state) => state.toggleGroup);
   const focusFeature = useSandbox((state) => state.focusFeature);
-  const patchFeature = useSandbox((state) => state.patchFeature);
   const deleteFeature = useSandbox((state) => state.deleteFeature);
+  const viewSplit = useSandbox((state) => state.viewSplit);
+  const setViewSplit = useSandbox((state) => state.setViewSplit);
   const [query, setQuery] = useState("");
   const shown = useMemo(() => {
     const text = query.trim();
@@ -53,9 +52,30 @@ export function Inspector() {
     );
   }
   if (scenario.mode === "view") {
+    const picked = scenario.features.find((item) => item.id === selectedId) ?? null;
     return (
       <aside className="panel viewing">
-        <FeatureList shown={shown} selectedId={selectedId} scenario={scenario} onFocus={focusFeature} onPatch={patchFeature} onDelete={deleteFeature} editable={false} />
+        <div className="view-top" style={{ flexBasis: `${Math.round(viewSplit * 100)}%` }}>
+          <FeatureList shown={shown} selectedId={selectedId} scenario={scenario} onFocus={focusFeature} onDelete={deleteFeature} editable={false} />
+        </div>
+        <div
+          className="splitter"
+          role="separator"
+          aria-orientation="horizontal"
+          onPointerDown={(event) => {
+            const panel = event.currentTarget.parentElement;
+            if (!panel) return;
+            const rect = panel.getBoundingClientRect();
+            const move = (ev: PointerEvent) => setViewSplit((ev.clientY - rect.top) / rect.height);
+            const up = () => {
+              window.removeEventListener("pointermove", move);
+              window.removeEventListener("pointerup", up);
+            };
+            window.addEventListener("pointermove", move);
+            window.addEventListener("pointerup", up);
+          }}
+        />
+        <div className="view-rest">{picked ? <Dossier feature={picked} scenario={scenario} /> : <p className="empty">点一个标绘查看资料。</p>}</div>
       </aside>
     );
   }
@@ -82,7 +102,7 @@ export function Inspector() {
           aria-label="筛选标绘"
         />
       </div>
-      <FeatureList shown={shown} selectedId={selectedId} scenario={scenario} onFocus={focusFeature} onPatch={patchFeature} onDelete={deleteFeature} editable />
+      <FeatureList shown={shown} selectedId={selectedId} scenario={scenario} onFocus={focusFeature} onDelete={deleteFeature} editable />
       <details className="help">
         <summary>快捷键</summary>
         <p>V 选择 · U 部队 · F 工事 · T 地名</p>
@@ -636,7 +656,7 @@ export function FeatureCard() {
   if (live && !board) held.current = live;
   const feature = held.current;
   return (
-    <Presence open={Boolean(live) && !board}>
+    <Presence open={Boolean(live) && !board && scenario.mode !== "view"}>
       {(closing) =>
         feature ? (
           <aside className={closing ? "info-card out" : "info-card"} aria-label="标绘详情">
@@ -663,7 +683,6 @@ function FeatureList({
   selectedId,
   scenario,
   onFocus,
-  onPatch,
   onDelete,
   editable,
 }: {
@@ -671,66 +690,165 @@ function FeatureList({
   selectedId: string | null;
   scenario: Scenario;
   onFocus: (id: string) => void;
-  onPatch: (id: string, partial: object) => void;
   onDelete: (id: string) => void;
   editable: boolean;
 }) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
-  const groups = GROUPS.map((group) => ({ ...group, items: shown.filter((item) => groupOf(item) === group.id) })).filter((group) => group.items.length);
-  if (!groups.length) return <p className="empty">还没有标绘。从左侧选一个工具，直接画在地图上。</p>;
+  const setHidden = useSandbox((state) => state.setFeaturesHidden);
+  const units = useMemo(() => shown.filter((item): item is UnitFeature => item.kind === "unit"), [shown]);
+  if (!shown.length) return <p className="empty">还没有标绘。从左侧选一个工具，直接画在地图上。</p>;
+  const branch = (root: UnitFeature) => [...descendantIds(units, root.id)];
   return (
-    <div className="feat-groups">
-      {groups.map((group) => {
-        const expanded = open[group.id] ?? group.items.some((item) => item.id === selectedId);
+    <div className="org-tree feat-tree">
+      {scenario.factions.map((faction) => {
+        const mine = shown.filter((item) => item.faction === faction.id);
+        if (!mine.length) return null;
+        const factionUnits = mine.filter((item): item is UnitFeature => item.kind === "unit");
+        const marks = mine.filter((item) => item.kind !== "unit");
+        const id = `side:${faction.id}`;
+        const expanded = open[id] !== false;
+        const color = factionColor(scenario.factions, faction.id);
         return (
-          <section key={group.id}>
-            <button
-              type="button"
-              className="group-toggle"
-              aria-expanded={expanded}
-              onClick={() => setOpen((current) => ({ ...current, [group.id]: !expanded }))}
-            >
-              <b>{group.label}</b>
-              <small>{group.items.length}</small>
-            </button>
+          <section key={faction.id} className="side-block" style={{ ["--side" as string]: color }}>
+            <div className="side-head">
+              <BranchCheck ids={mine.map((item) => item.id)} features={mine} onChange={setHidden} />
+              <button type="button" className="twist" aria-label={expanded ? "收起" : "展开"} onClick={() => setOpen((current) => ({ ...current, [id]: !expanded }))}>
+                {expanded ? "−" : "+"}
+              </button>
+              <span className="tree-name">
+                <i className="swatch" style={{ background: color }} />
+                <b>{faction.name || "未命名"}</b>
+              </span>
+            </div>
             {expanded ? (
-              <ul className="feat-list">
-                {group.items.map((item) => (
-                  <li key={item.id}>
-                    <button
-                      type="button"
-                      className={item.id === selectedId ? "row on" : "row"}
-                      data-side={factionTone(scenario.factions, item.faction)}
-                      style={{ boxShadow: `inset 2px 0 0 ${factionColor(scenario.factions, item.faction)}` }}
-                      onClick={() => onFocus(item.id)}
-                    >
-                      <span>
-                        <b>{item.name || "未命名"}</b>
-                        <small>{kindLabel(item, scenario)}</small>
-                      </span>
-                    </button>
-                    {editable ? (
-                      <>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          aria-label={item.hidden ? "显示" : "隐藏"}
-                          onClick={() => onPatch(item.id, { hidden: !item.hidden })}
-                        >
-                          {item.hidden ? <EyeOff size={16} /> : <Eye size={16} />}
+              <div className="side-body">
+                {(["land", "sea", "air"] as const).map((service) => {
+                  const slice = factionUnits.filter((unit) => unit.service === service);
+                  if (!slice.length) return null;
+                  const rows = commandRows(slice, scenario.levels, open);
+                  return (
+                    <div key={service}>
+                      <p className="svc-head">
+                        <BranchCheck ids={slice.map((unit) => unit.id)} features={slice} onChange={setHidden} />
+                        <span>{SERVICES.find((item) => item.id === service)?.label}</span>
+                      </p>
+                      {rows.map((row) => {
+                        const kids = branch(row.unit);
+                        const levelName = scenario.levels.find((level) => level.id === row.unit.levelId)?.name ?? "层级";
+                        return (
+                          <div key={row.unit.id} className={row.unit.hidden ? "limb is-dim" : "limb"} style={{ marginLeft: row.depth * 14 }}>
+                            <div className="tree-row">
+                              <BranchCheck ids={kids} features={factionUnits} onChange={setHidden} />
+                              {row.children ? (
+                                <button
+                                  type="button"
+                                  className="twist"
+                                  aria-label="下级"
+                                  onClick={() => setOpen((current) => ({ ...current, [row.unit.id]: current[row.unit.id] === false }))}
+                                >
+                                  {open[row.unit.id] === false ? "+" : "−"}
+                                </button>
+                              ) : (
+                                <span className="twist ghost" />
+                              )}
+                              <button type="button" className={row.unit.id === selectedId ? "tree-name on" : "tree-name"} onClick={() => onFocus(row.unit.id)}>
+                                <em className="rank">{levelName}</em>
+                                <b>{row.unit.name || "未命名"}</b>
+                              </button>
+                              {editable ? (
+                                <button type="button" className="icon-btn" aria-label="删除" onClick={() => onDelete(row.unit.id)}>
+                                  <Trash2 size={15} />
+                                </button>
+                              ) : null}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+                {marks.length ? (
+                  <div>
+                    <p className="svc-head">
+                      <BranchCheck ids={marks.map((item) => item.id)} features={marks} onChange={setHidden} />
+                      <span>标绘</span>
+                    </p>
+                    {marks.map((item) => (
+                      <div key={item.id} className={item.hidden ? "tree-row is-dim" : "tree-row"}>
+                        <BranchCheck ids={[item.id]} features={[item]} onChange={setHidden} />
+                        <button type="button" className={item.id === selectedId ? "tree-name on" : "tree-name"} onClick={() => onFocus(item.id)}>
+                          <b>{item.name || "未命名"}</b>
+                          <small>{kindLabel(item, scenario)}</small>
                         </button>
-                        <button type="button" className="icon-btn" aria-label="删除" onClick={() => onDelete(item.id)}>
-                          <Trash2 size={16} />
-                        </button>
-                      </>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
+                        {editable ? (
+                          <button type="button" className="icon-btn" aria-label="删除" onClick={() => onDelete(item.id)}>
+                            <Trash2 size={15} />
+                          </button>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
             ) : null}
           </section>
         );
       })}
     </div>
   );
+}
+
+function BranchCheck({
+  ids,
+  features,
+  onChange,
+}: {
+  ids: string[];
+  features: Feature[];
+  onChange: (ids: string[], hidden: boolean) => void;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  const rows = features.filter((item) => ids.includes(item.id));
+  const hidden = rows.filter((item) => item.hidden).length;
+  const mixed = hidden > 0 && hidden < rows.length;
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = mixed;
+  }, [mixed]);
+  if (!rows.length) return null;
+  return (
+    <input
+      ref={ref}
+      className="branch-check"
+      type="checkbox"
+      aria-label="显示或隐藏"
+      checked={hidden === 0}
+      onChange={() => onChange(ids, hidden === 0)}
+    />
+  );
+}
+
+function commandRows(slice: UnitFeature[], levels: Scenario["levels"], open: Record<string, boolean>) {
+  const rank = (unit: UnitFeature) => levelRank(levels, unit.levelId);
+  const sort = (list: UnitFeature[]) => list.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, "zh"));
+  const ids = new Set(slice.map((unit) => unit.id));
+  const children = new Map<string, UnitFeature[]>();
+  const tops: UnitFeature[] = [];
+  for (const unit of slice) {
+    if (unit.parentId && ids.has(unit.parentId)) {
+      const list = children.get(unit.parentId) ?? [];
+      list.push(unit);
+      children.set(unit.parentId, list);
+    } else tops.push(unit);
+  }
+  sort(tops);
+  for (const list of children.values()) sort(list);
+  const rows: { unit: UnitFeature; depth: number; children: boolean }[] = [];
+  const walk = (unit: UnitFeature, depth: number) => {
+    const kids = children.get(unit.id) ?? [];
+    rows.push({ unit, depth, children: kids.length > 0 });
+    if (open[unit.id] === false) return;
+    for (const child of kids) walk(child, depth + 1);
+  };
+  tops.forEach((unit) => walk(unit, 0));
+  return rows;
 }

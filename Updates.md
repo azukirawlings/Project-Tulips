@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.8 beta
+
+1. A selected freehand line has a plus at each end. Choose extend, then press and drag to continue that end, or choose to drag either endpoint. Esc cancels.
+2. The night and plain basemaps stop at zoom 16. Relief and imagery are unchanged.
+3. View mode does not drag lines, areas, or units. A click still opens the dossier. The divider between the list and the dossier can be dragged.
+4. Releasing a line leaves unit markers movable. Marks along a line do not take clicks. The plus stays on a long freehand line.
+5. The graphics list is a tree: faction, then service and command, with other graphics under 标绘. A check on a faction, service, or parent shows or hides the whole branch. Mixed children are half-checked. Hidden names are dim. View mode uses the same tree without delete.
+
 ## 1.0.7 beta
 
 1. Panning and zooming stay smooth. A range ring outside the view, or one that fills the screen, is not drawn in full. Icons outside the view are taken off the map until they return.
@@ -10,11 +18,6 @@
 6. Unit icons are rectangular and slightly larger than fortification icons. The symbol sits inside the plate, and the plate has a black border.
 7. A route name sits beside the line. A range is labeled with the owner's name and range. An area of effect is labeled with the work's name. A defense line can be turned to face the other side.
 8. Settings adds a compact mode. For each service, only the highest echelon present on the map keeps its name. Strongpoints and special works keep theirs. The selected unit still shows its name.
-9. A selected freehand line has a plus at each end. Choose extend, then press and drag to continue that end, or choose to drag either endpoint. Esc cancels.
-10. The night and plain basemaps stop at zoom 16. Relief and imagery are unchanged.
-11. View mode does not drag lines, areas, or units. A click still opens the dossier. The divider between the list and the dossier can be dragged.
-12. Releasing a line leaves unit markers movable. Marks along a line do not take clicks. The plus stays on a long freehand line.
-13. The graphics list is a tree: faction, then service and command, with other graphics under 标绘. A check on a faction, service, or parent shows or hides the whole branch. Mixed children are half-checked. Hidden names are dim. View mode uses the same tree without delete.
 
 ## 1.0.5 beta
 
